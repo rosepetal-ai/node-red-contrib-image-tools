@@ -82,7 +82,7 @@ cd ~/.node-red && npm install /path/to/node-red-contrib-image-tools
 ### Specialized Nodes - AI/ML Integration
 | Node | Purpose | Key Features |
 |------|---------|-------------|
-| **[cropBB](docs/nodes/specialized/cropBB.md)** | Extract crops from AI bounding boxes | Object detection integration, confidence filtering |
+| **[cropBB](docs/nodes/specialized/cropBB.md)** | Extract crops from AI bounding boxes | Object detection integration, oriented boxes (OBB) straightened, confidence filtering |
 | **[image-align](docs/nodes/specialized/image-align.md)** | Align an image to a reference with ECC, ORB/SIFT features, or both | Translation to homography models, speed presets |
 | **[heat-diff](docs/nodes/specialized/heat-diff.md)** | Heat map of the difference between two images | Colormaps, blur and threshold, difference statistics |
 
