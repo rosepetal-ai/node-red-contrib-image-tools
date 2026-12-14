@@ -1,7 +1,10 @@
 // ───────── src/crop.cpp ───────────────────────────────────────────────
 #include <napi.h>
 #include <opencv2/opencv.hpp>
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <stdexcept>
 #include "utils.h"          // CaptureImage, PrepareForEncoding, EncodeToFormat…
 
 /*────────────────────────── Worker ───────────────────────────────────*/
@@ -132,5 +135,180 @@ Napi::Value Crop(const Napi::CallbackInfo& info)
   Napi::Function cb = info[i].As<Napi::Function>();
 
   (new CropWorker(cb,img,x,y,width,height,norm,outputFormat,quality,pngOptimize))->Queue();
+  return env.Undefined();
+}
+
+
+/*────────────────────── Rotated crop (oriented boxes) ────────────────*/
+// Cuts the rectangle of size width × height centred on (cx, cy) whose x axis
+// points along `angleDeg` (degrees, clockwise on screen: atan2(dy, dx) with y
+// down) and returns it upright, i.e. with that axis horizontal. All values are
+// pixels of the source image, with pixel i covering [i, i+1). Whatever falls
+// outside the image is filled with zeros.
+class CropRotatedWorker : public Napi::AsyncWorker {
+public:
+  CropRotatedWorker(Napi::Function cb,
+                    const Napi::Value& imgVal,
+                    double cx,double cy,double width,double height,double angleDeg,
+                    std::string outputFormat,int quality = 90,bool pngOptimize = false)
+    : Napi::AsyncWorker(cb),
+      cx_(cx),cy_(cy),width_(width),height_(height),angleDeg_(angleDeg),
+      outputFormat_(std::move(outputFormat)),quality_(quality),pngOptimize_(pngOptimize)
+  {
+    // JS thread: metadata + persistent reference only (no decode, no pixels)
+    try {
+      src_ = CaptureImage(imgVal);
+    } catch (const Napi::Error& e) {
+      captureFailed_ = true; SetError(e.Message());
+    } catch (const std::exception& e) {
+      captureFailed_ = true; SetError(e.what());
+    }
+  }
+
+protected:
+  void Execute() override {
+    if (captureFailed_) return;
+    try {
+      /* ─ convertMs: decode (encoded inputs only), worker thread ─ */
+      int64 t0 = cv::getTickCount();
+      src_.Materialize();
+      input_   = src_.mat;
+      channel_ = src_.colorSpace;
+      convertMs_ = (cv::getTickCount()-t0)/cv::getTickFrequency()*1e3;
+
+      /* ─ taskMs ─ */
+      t0 = cv::getTickCount();
+
+      if (!std::isfinite(cx_) || !std::isfinite(cy_) || !std::isfinite(angleDeg_) ||
+          !std::isfinite(width_) || !std::isfinite(height_) || width_ <= 0 || height_ <= 0)
+        throw std::runtime_error("cropRotated: centre, size and angle must be finite and the size positive");
+
+      const int W = input_.cols, H = input_.rows;
+      const double outWd = std::max(1.0, std::round(width_));
+      const double outHd = std::max(1.0, std::round(height_));
+      // An oriented box cannot be longer than the diagonal of the image it is in.
+      const double diag = std::ceil(std::hypot(double(W), double(H))) + 2.0;
+      if (outWd > diag || outHd > diag)
+        throw std::runtime_error("cropRotated: the box is larger than the image");
+      const int outW = int(outWd), outH = int(outHd);
+
+      // Output pixel (u, v) → source pixel (its centre is integer for warpAffine):
+      //   offset in the box frame: ox = (u + 0.5 - outW/2)·sx, oy = (v + 0.5 - outH/2)·sy
+      //   source = (cx, cy) - 0.5 + R(angle)·(ox, oy)
+      const double sx = width_  / outW;
+      const double sy = height_ / outH;
+      const double rad = angleDeg_ * CV_PI / 180.0;
+      const double c = std::cos(rad), s = std::sin(rad);
+      const double ox0 = (0.5 - outW / 2.0) * sx;
+      const double oy0 = (0.5 - outH / 2.0) * sy;
+      double m[6] = {
+        c * sx, -s * sy, cx_ - 0.5 + c * ox0 - s * oy0,
+        s * sx,  c * sy, cy_ - 0.5 + s * ox0 + c * oy0
+      };
+
+      // Work on the part of the image the box covers: the warp then never
+      // sees coordinates beyond its fixed-point range on very large images.
+      const double hw = width_ / 2.0, hh = height_ / 2.0;
+      const double ex = std::abs(c) * hw + std::abs(s) * hh;   // half extents of the
+      const double ey = std::abs(s) * hw + std::abs(c) * hh;   // axis-aligned bounds
+      const int x0 = std::max(0, int(std::floor(cx_ - ex)) - 2);
+      const int y0 = std::max(0, int(std::floor(cy_ - ey)) - 2);
+      const int x1 = std::min(W, int(std::ceil(cx_ + ex)) + 2);
+      const int y1 = std::min(H, int(std::ceil(cy_ + ey)) + 2);
+
+      if (x1 <= x0 || y1 <= y0) {
+        // The box does not touch the image at all.
+        result_ = cv::Mat::zeros(outH, outW, input_.type());
+      } else {
+        const cv::Mat roi = input_(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+        m[2] -= x0;
+        m[5] -= y0;
+        const cv::Mat M(2, 3, CV_64F, m);
+        cv::warpAffine(roi, result_, M, cv::Size(outW, outH),
+                       cv::INTER_LINEAR | cv::WARP_INVERSE_MAP,
+                       cv::BORDER_CONSTANT, cv::Scalar());
+      }
+
+      taskMs_ = (cv::getTickCount()-t0)/cv::getTickFrequency()*1e3;
+
+      /* ─ Multi-format encoding (encodeMs) ─ */
+      if(outputFormat_ != "raw"){
+        const cv::Mat srcForEncoding =
+              PrepareForEncoding(result_, channel_, outputFormat_);
+        encodeMs_ = EncodeToFormat(srcForEncoding, encodedBuf_, outputFormat_, quality_, pngOptimize_);
+      } else {
+        FinalizeForOutput(result_);
+      }
+    } catch (const std::exception& e) { SetError(e.what()); }
+  }
+
+  void OnOK() override {
+    Napi::Env env = Env();
+    Napi::Value jsImg = (outputFormat_ != "raw")
+        ? VectorToBuffer(env,std::move(encodedBuf_))        // 0-copy
+        : MatToRawJS(env,result_,channel_);
+
+    Napi::Object out = Napi::Object::New(env);
+    out.Set("image",  jsImg);
+    out.Set("timing", MakeTimingJS(env,convertMs_,taskMs_,encodeMs_));
+    Callback().Call({ env.Null(), out });
+  }
+
+  void OnError(const Napi::Error& e) override {
+    Callback().Call({ e.Value(), Env().Null() });
+  }
+
+private:
+  ImageSource src_;
+  cv::Mat input_, result_;
+  double cx_, cy_, width_, height_, angleDeg_;
+  std::string outputFormat_;
+  int quality_;
+  bool pngOptimize_;
+  std::string channel_;
+  bool captureFailed_ = false;
+
+  double convertMs_{0.0}, taskMs_{0.0}, encodeMs_{0.0};
+  std::vector<uchar> encodedBuf_;
+};
+
+/*──────── binding: cropRotated(image,cx,cy,width,height,angleDeg,[outputFormat],[quality],[pngOptimize],cb) ─*/
+Napi::Value CropRotated(const Napi::CallbackInfo& info)
+{
+  Napi::Env env = info.Env();
+  const char* usage =
+    "cropRotated(image,cx,cy,width,height,angleDeg,[outputFormat],[quality],[pngOptimize],callback)";
+  if(info.Length()<7||info.Length()>10||!info[info.Length()-1].IsFunction())
+    return Napi::TypeError::New(env, usage).Value();
+  for (int k = 1; k <= 5; ++k)
+    if (!info[k].IsNumber()) return Napi::TypeError::New(env, usage).Value();
+
+  int i=0;
+  Napi::Value img = info[i++];
+  double cx = info[i++].As<Napi::Number>(),
+         cy = info[i++].As<Napi::Number>(),
+         width = info[i++].As<Napi::Number>(),
+         height = info[i++].As<Napi::Number>(),
+         angleDeg = info[i++].As<Napi::Number>();
+
+  std::string outputFormat = "raw";
+  int quality = 90;
+  bool pngOptimize = false;
+
+  if (info.Length() >= 8) {
+    outputFormat = info[i++].As<Napi::String>().Utf8Value();
+  }
+
+  if (info.Length() >= 9) {
+    quality = info[i++].As<Napi::Number>().Int32Value();
+  }
+
+  if (info.Length() == 10) {
+    pngOptimize = info[i++].As<Napi::Boolean>().Value();
+  }
+
+  Napi::Function cb = info[i].As<Napi::Function>();
+
+  (new CropRotatedWorker(cb,img,cx,cy,width,height,angleDeg,outputFormat,quality,pngOptimize))->Queue();
   return env.Undefined();
 }

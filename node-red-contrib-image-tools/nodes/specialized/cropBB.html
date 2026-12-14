@@ -23,6 +23,9 @@
       // Filtering options
       minConfidence:{value:0.5},
       minConfidenceType:{value:"num"},
+
+      // Orientation of the upright crop of a rotated box (OBB)
+      obbOrientation:{value:"nearest"},
       
       // Debug configuration
       debugEnabled:{value:false},
@@ -182,6 +185,14 @@
     <input type="text" id="node-input-minConfidence" style="width: 70%;">
     <input type="hidden" id="node-input-minConfidenceType">
   </div>
+  <div class="form-row">
+    <label for="node-input-obbOrientation"><i class="fa fa-rotate-right"></i> Rotated Boxes</label>
+    <select id="node-input-obbOrientation" style="width: 70%;">
+      <option value="nearest">Straighten (smallest rotation)</option>
+      <option value="landscape">Long side horizontal</option>
+      <option value="corners">Follow corner order</option>
+    </select>
+  </div>
 
 </script>
 
@@ -192,6 +203,8 @@
   <h3>Details</h3>
   <p>This node takes images and their corresponding bounding box data (typically from an inferencer node)
   and extracts each detected region as a separate image crop. Each crop is paired with its detection metadata.</p>
+  <p>Oriented boxes (OBB), as an oriented-box model returns them, are accepted too: the rotated rectangle is
+  straightened, so every crop is an upright rectangle (angle 0) that holds only the box.</p>
 
   <h3>Inputs</h3>
   <dl class="message-properties">
@@ -199,13 +212,17 @@
     <dd>Single image or array of images in standard Rosepetal format</dd>
 
     <dt>Bounding Boxes<span class="property-type">array</span></dt>
-    <dd>Array of detection objects with format: <code>[{raw_boxes: [[x1,y1],...], tag: "label", confidence: 0.95}, ...]</code></dd>
+    <dd>Array of detection objects with format: <code>[{raw_boxes: [[x1,y1],...], tag: "label", confidence: 0.95}, ...]</code>.
+    <code>raw_boxes</code> holds the four corners of the box, normalized 0-1, axis-aligned or rotated, in any order around the box.
+    Without <code>raw_boxes</code> the box is read from <code>4points</code>, <code>xywhr</code>, <code>cwh</code> or <code>2points</code>.</dd>
   </dl>
 
   <h3>Outputs</h3>
   <dl class="message-properties">
     <dt>crops<span class="property-type">array</span></dt>
-    <dd>Array of image objects with metadata. Each element is directly usable as an image with added <code>tag</code>, <code>confidence</code>, and <code>bbox</code> properties.</dd>
+    <dd>Array of image objects with metadata. Each element is directly usable as an image with added <code>tag</code>, <code>confidence</code>, and <code>bbox</code> properties.
+    For a rotated box, <code>bbox</code> is its axis-aligned bounds and <code>bbox.obb</code> is the rectangle that was cut:
+    <code>{cx, cy, width, height, angle, corners}</code> in pixels of the source image, <code>angle</code> in degrees (clockwise) being the rotation the crop removed.</dd>
   </dl>
   
   <h3>Configuration</h3>
@@ -221,6 +238,12 @@
     
     <dt>Min Confidence</dt>
     <dd>Filter out detections below this confidence threshold (0.0-1.0)</dd>
+
+    <dt>Rotated Boxes</dt>
+    <dd>Which way up the crop of a rotated box comes out. <b>Straighten (smallest rotation)</b> (default) turns the box
+    by at most 45°, so the object looks as it does in the image. <b>Long side horizontal</b> always returns a landscape crop,
+    turning at most 90°. <b>Follow corner order</b> puts the edge from the first corner to the second on the horizontal, pointing right.
+    Axis-aligned boxes are cut as they are with the first option. Areas of a rotated box outside the image are black.</dd>
     
     <dt>Debug</dt>
     <dd>Enable debug image display in Node-RED editor</dd>
@@ -287,5 +310,6 @@ const mountains = crops.filter(c => c.tag === "mountain");
 crops.sort((a, b) => b.confidence - a.confidence);</pre>
   
   <h3>Performance</h3>
-  <p>Uses optimized C++ backend for fast crop extraction. Multiple crops are processed in parallel for best performance.</p>
+  <p>Uses optimized C++ backend for fast crop extraction. Multiple crops are processed in parallel for best performance.
+  Axis-aligned boxes are copied without resampling; rotated boxes are resampled once (bilinear).</p>
 </script>

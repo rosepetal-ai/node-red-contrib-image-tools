@@ -28,7 +28,7 @@ const execFileAsync = util.promisify(execFile);
 
 /** Public API of the native addon (mirrors rosepetal-image-engine/src/main.cpp). */
 const FUNCTION_NAMES = [
-  'resize', 'rotate', 'crop', 'concat', 'padding', 'filter',
+  'resize', 'rotate', 'crop', 'cropRotated', 'concat', 'padding', 'filter',
   'mosaic', 'advancedMosaic', 'blend', 'addMask', 'addMasks', 'addBBs',
   'imageAlign', 'draw', 'colorConvert', 'heatDiff',
   'decode', 'encode'

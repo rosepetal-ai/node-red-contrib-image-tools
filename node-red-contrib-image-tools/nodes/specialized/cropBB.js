@@ -1,10 +1,14 @@
 /**
  * Node-RED logic for cropBB (Crop Bounding Boxes)
- * Extracts image crops from bounding box detection results
+ * Extracts image crops from bounding box detection results.
+ * Axis-aligned boxes are cut straight out of the image; oriented boxes (OBB)
+ * are straightened, so every crop is an upright rectangle.
  * @author Rosepetal
  */
 const { performance } = require('perf_hooks');
 const CppProcessor = require('../../lib/cpp-bridge.js');
+const InfTx = require('../../lib/inference-transform.js');
+const OBB = require('../../lib/oriented-box.js');
 
 module.exports = function (RED) {
   const NodeUtils = require('../../lib/node-utils.js')(RED);
@@ -32,6 +36,8 @@ module.exports = function (RED) {
         const useSharpWebp = outputFormat === 'webp' && NodeUtils.hasAdvancedWebpOptions(config);
         const cppFormat = useSharpWebp ? 'raw' : outputFormat;
         const minConfidence = NodeUtils.resolveDimension(node, config.minConfidenceType, config.minConfidence, msg) || 0.5;
+        /* How the upright crop of a rotated box is oriented (see lib/oriented-box.js) */
+        const obbOrientation = OBB.ORIENTATIONS.includes(config.obbOrientation) ? config.obbOrientation : 'nearest';
 
         /* Get input data */
         const { value: imageData, error: imageErr } =
@@ -139,7 +145,7 @@ module.exports = function (RED) {
         /* Filter detections by confidence and extract bounding boxes */
         const validBboxes = [];
         for (const detection of detections) {
-          const bbox = parseSingleDetection(detection, minConfidence, image, node);
+          const bbox = parseSingleDetection(detection, minConfidence, image, node, obbOrientation);
           if (bbox) {
             validBboxes.push(bbox);
           }
@@ -164,7 +170,13 @@ module.exports = function (RED) {
           // Convert bbox coordinates to crop parameters
           const { x, y, width, height, label, confidence, originalBbox } = bbox;
 
-          return CppProcessor.crop(image, x, y, width, height, false, cppFormat, outputQuality, pngOptimize)
+          // A rotated box is resampled into an upright rectangle (angle 0);
+          // an axis-aligned one is a plain region of the image.
+          const job = bbox.rotated
+            ? CppProcessor.cropRotated(image, bbox.cx, bbox.cy, width, height, bbox.angle, cppFormat, outputQuality, pngOptimize)
+            : CppProcessor.crop(image, x, y, width, height, false, cppFormat, outputQuality, pngOptimize);
+
+          return job
             .then(result => ({
               ...result.image,           // Spread image properties (data, width, height, channels, colorSpace, dtype)
               tag: label,                // Add tag metadata directly
@@ -252,16 +264,21 @@ module.exports = function (RED) {
     });
   }
 
+  const round3 = (v) => Math.round(v * 1000) / 1000;
+
   /**
    * Parse a single detection object into standardized bbox format
    * Handles the format:
    * {
-   *   "raw_boxes": [[x1,y1], [x2,y1], [x2,y2], [x1,y2]], // normalized 0-1 coordinates
+   *   "raw_boxes": [[x0,y0], [x1,y1], [x2,y2], [x3,y3]], // 4 corners, normalized 0-1
    *   "confidence": 0.97,
    *   "tag": "mountain"
    * }
+   * The corners may describe an axis-aligned box or an oriented one (OBB), in
+   * any order around the box. Without `raw_boxes` the box is taken from
+   * `4points`, `xywhr`, `cwh` or `2points`, whichever the detection carries.
    */
-  function parseSingleDetection(det, minConfidence, image, node) {
+  function parseSingleDetection(det, minConfidence, image, node, obbOrientation) {
     if (!det || typeof det !== 'object') return null;
 
     // Extract confidence
@@ -272,25 +289,30 @@ module.exports = function (RED) {
     const label = det.tag || 'unknown';
 
     // Extract coordinates from 4-corner format
-    if (!det.raw_boxes || !Array.isArray(det.raw_boxes) || det.raw_boxes.length !== 4) {
-      node.warn(`Invalid raw_boxes format in detection: expected 4 corner points, got ${det.raw_boxes}`);
+    let corners = OBB.readCorners(det.raw_boxes);
+    if (!corners) {
+      // No usable raw_boxes: derive them from another box format, on a copy
+      // so the incoming detection is left as it came.
+      const copy = { ...det };
+      try { InfTx.ensureRawBoxes(copy); } catch (_) { /* reported below */ }
+      corners = OBB.readCorners(copy.raw_boxes);
+    }
+    if (!corners) {
+      node.warn(`Invalid raw_boxes format in detection: expected 4 corner points, got ${JSON.stringify(det.raw_boxes)}`);
       return null;
     }
 
     try {
-      // Parse 4 corner points: [[x1,y1], [x2,y1], [x2,y2], [x1,y2]]
-      const [[x1, y1], [x2, y1_check], [x2_check, y2], [x1_check, y2_check]] = det.raw_boxes;
-
-      // Validate corner format consistency
-      if (x2 !== x2_check || x1 !== x1_check || y1 !== y1_check || y2 !== y2_check) {
-        node.warn(`Inconsistent corner points in detection raw_boxes: ${JSON.stringify(det.raw_boxes)}`);
-        return null;
-      }
-
-      // Coordinates are normalized (0-1), convert to pixels
       const imageWidth = image.width;
       const imageHeight = image.height;
-      
+
+      // Axis-aligned bounds of the box, normalized (0-1)
+      const xs = corners.map(c => c[0]);
+      const ys = corners.map(c => c[1]);
+      const x1 = Math.min(...xs), x2 = Math.max(...xs);
+      const y1 = Math.min(...ys), y2 = Math.max(...ys);
+
+      // Coordinates are normalized (0-1), convert to pixels
       const x = Math.round(x1 * imageWidth);
       const y = Math.round(y1 * imageHeight);
       const width = Math.round((x2 - x1) * imageWidth);
@@ -308,20 +330,68 @@ module.exports = function (RED) {
       const clippedWidth = Math.min(width, imageWidth - clippedX);
       const clippedHeight = Math.min(height, imageHeight - clippedY);
 
-      return {
+      const originalBbox = {
         x: clippedX,
         y: clippedY,
         width: clippedWidth,
         height: clippedHeight,
+        normalized: { x1, y1, x2, y2 }
+      };
+
+      // The rectangle the corners describe, measured in pixels
+      const rect = OBB.fitOrientedRect(corners, imageWidth, imageHeight, obbOrientation);
+
+      if (rect.axisAligned) {
+        return {
+          rotated: false,
+          x: clippedX,
+          y: clippedY,
+          width: clippedWidth,
+          height: clippedHeight,
+          label: String(label),
+          confidence: Number(confidence),
+          originalBbox
+        };
+      }
+
+      /* Oriented box: the crop is the rotated rectangle itself, straightened */
+      if (Math.round(rect.width) <= 0 || Math.round(rect.height) <= 0) {
+        node.warn(`Invalid dimensions: width=${Math.round(rect.width)}, height=${Math.round(rect.height)} for raw_boxes ${JSON.stringify(det.raw_boxes)}`);
+        return null;
+      }
+      if (x2 <= 0 || y2 <= 0 || x1 >= 1 || y1 >= 1) {
+        node.warn(`Rotated box outside the image, skipped (coordinates must be normalized 0-1): raw_boxes ${JSON.stringify(det.raw_boxes)}`);
+        return null;
+      }
+      // Nothing inside an image is longer than its diagonal: a bigger box
+      // means the coordinates are not normalized 0-1.
+      const diagonal = Math.hypot(imageWidth, imageHeight);
+      if (rect.width > diagonal || rect.height > diagonal) {
+        node.warn(`Rotated box larger than the image, skipped (coordinates must be normalized 0-1): raw_boxes ${JSON.stringify(det.raw_boxes)}`);
+        return null;
+      }
+
+      // `bbox` keeps describing the axis-aligned bounds of the box; `obb` is
+      // the rotated rectangle that was actually cut, in pixels of the source.
+      originalBbox.obb = {
+        cx: round3(rect.cx),
+        cy: round3(rect.cy),
+        width: round3(rect.width),
+        height: round3(rect.height),
+        angle: round3(rect.angle),
+        corners: OBB.orientedRectCorners(rect).map(([px, py]) => [round3(px), round3(py)])
+      };
+
+      return {
+        rotated: true,
+        cx: rect.cx,
+        cy: rect.cy,
+        width: rect.width,
+        height: rect.height,
+        angle: rect.angle,
         label: String(label),
         confidence: Number(confidence),
-        originalBbox: { 
-          x: clippedX, 
-          y: clippedY, 
-          width: clippedWidth, 
-          height: clippedHeight,
-          normalized: { x1, y1, x2, y2 }
-        }
+        originalBbox
       };
     } catch (error) {
       node.warn(`Error parsing detection box: ${error.message}`);

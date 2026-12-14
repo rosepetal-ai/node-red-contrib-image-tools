@@ -81,7 +81,7 @@ All node types are prefixed with `rp-` and appear under the **RP Image** categor
 
 | Node | Purpose |
 |------|---------|
-| **[rp-cropBB](./nodes/specialized/cropBB.md)** | Extract one crop per bounding box of an inference result, filtered by a minimum confidence |
+| **[rp-cropBB](./nodes/specialized/cropBB.md)** | Extract one crop per bounding box of an inference result, axis-aligned or oriented (straightened), filtered by a minimum confidence |
 | **[rp-image-align](./nodes/specialized/image-align.md)** | Align a target image to a reference image with ECC, with ORB or SIFT features, or with features refined by ECC |
 | **[rp-heat-diff](./nodes/specialized/heat-diff.md)** | Compute the per-pixel absolute difference of two images as a color-mapped heat image, with optional difference statistics |
 
